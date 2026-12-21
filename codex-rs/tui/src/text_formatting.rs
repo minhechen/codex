@@ -101,6 +101,25 @@ pub(crate) fn truncate_text(text: &str, max_graphemes: usize) -> String {
     }
 }
 
+// Prefer keeping the last two segments when possible. Within each priority
+// group, try longer prefixes first, then longer suffixes.
+fn path_candidates(segment_count: usize) -> impl Iterator<Item = (usize, usize)> {
+    let desired_suffix = 2.min(segment_count - 1);
+    let preferred = (1..=segment_count - desired_suffix)
+        .rev()
+        .flat_map(move |left| {
+            (desired_suffix..=segment_count - left)
+                .rev()
+                .map(move |right| (left, right))
+        });
+    // Only the full path can have an empty suffix.
+    let fallback = (1..=segment_count).rev().filter_map(move |left| {
+        let right = usize::from(left < segment_count);
+        (right < desired_suffix).then_some((left, right))
+    });
+    preferred.chain(fallback)
+}
+
 /// Truncate a path-like string to the given display width, keeping leading and trailing segments
 /// where possible and inserting a single Unicode ellipsis between them. If an individual segment
 /// cannot fit, it is front-truncated with an ellipsis.
@@ -186,38 +205,7 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
         truncated
     };
 
-    let mut combos: Vec<(usize, usize)> = Vec::new();
     let segment_count = raw_segments.len();
-    for left in 1..=segment_count {
-        let min_right = if left == segment_count { 0 } else { 1 };
-        for right in min_right..=(segment_count - left) {
-            combos.push((left, right));
-        }
-    }
-    let desired_suffix = if segment_count > 1 {
-        std::cmp::min(2, segment_count - 1)
-    } else {
-        0
-    };
-    let mut prioritized: Vec<(usize, usize)> = Vec::new();
-    let mut fallback: Vec<(usize, usize)> = Vec::new();
-    for combo in combos {
-        if combo.1 >= desired_suffix {
-            prioritized.push(combo);
-        } else {
-            fallback.push(combo);
-        }
-    }
-    let sort_combos = |items: &mut Vec<(usize, usize)>| {
-        items.sort_by(|(left_a, right_a), (left_b, right_b)| {
-            left_b
-                .cmp(left_a)
-                .then_with(|| right_b.cmp(right_a))
-                .then_with(|| (left_b + right_b).cmp(&(left_a + right_a)))
-        });
-    };
-    sort_combos(&mut prioritized);
-    sort_combos(&mut fallback);
 
     let fit_segments =
         |segments: &mut Vec<Segment<'_>>, allow_front_truncate: bool| -> Option<String> {
@@ -271,7 +259,21 @@ pub(crate) fn center_truncate_path(path: &str, max_width: usize) -> String {
             }
         };
 
-    for (left_count, right_count) in prioritized.into_iter().chain(fallback) {
+    // Each nonempty printable ASCII segment needs at least one cell, even
+    // after truncation, plus a separator between adjacent segments.
+    let max_segments = if raw_segments
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+    {
+        max_width.div_ceil(2)
+    } else {
+        segment_count
+    };
+
+    for (left_count, right_count) in path_candidates(segment_count) {
+        if left_count + right_count > max_segments {
+            continue;
+        }
         let mut segments: Vec<Segment<'_>> = raw_segments[..left_count]
             .iter()
             .map(|seg| Segment {
@@ -402,6 +404,26 @@ mod tests {
         assert_eq!(
             result,
             r#"{"user": {"name": "John", "details": {"age": 30, "city": "NYC"}}}"#
+        );
+    }
+
+    #[test]
+    fn path_candidates_preserve_prefix_and_suffix_priority() {
+        assert_eq!(path_candidates(1).collect::<Vec<_>>(), vec![(1, 0)]);
+        assert_eq!(path_candidates(2).collect::<Vec<_>>(), vec![(1, 1), (2, 0)]);
+        assert_eq!(
+            path_candidates(4).collect::<Vec<_>>(),
+            vec![(2, 2), (1, 3), (1, 2), (4, 0), (3, 1), (2, 1), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn center_truncate_keeps_a_suffix_that_exactly_fits() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let path = format!("a{sep}b{sep}c{sep}d{sep}e{sep}f{sep}g");
+        assert_eq!(
+            center_truncate_path(&path, /*max_width*/ 7),
+            format!("a{sep}…{sep}f{sep}g")
         );
     }
 
