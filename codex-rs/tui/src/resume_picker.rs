@@ -2179,16 +2179,24 @@ impl PickerState {
     }
 
     fn apply_filter(&mut self) {
+        self.filter_rows(/*previous_query*/ None);
+    }
+
+    fn filter_rows(&mut self, previous_query: Option<&str>) {
         self.chord_matcher.cancel();
-        let base_iter = self
-            .all_rows
-            .iter()
-            .filter(|row| self.row_matches_filter(row));
-        if self.query.is_empty() {
-            self.filtered_rows = base_iter.cloned().collect();
+        let query = self.query.to_lowercase();
+        // Only query edits can reuse the current rows. Compare lowercase prefixes
+        // because appending a letter can change the casing of a final Greek sigma.
+        if previous_query.is_some_and(|prev| query.starts_with(&prev.to_lowercase())) {
+            self.filtered_rows.retain(|row| row.matches_query(&query));
         } else {
-            let q = self.query.to_lowercase();
-            self.filtered_rows = base_iter.filter(|r| r.matches_query(&q)).cloned().collect();
+            self.filtered_rows = self
+                .all_rows
+                .iter()
+                .filter(|row| self.row_matches_filter(row))
+                .filter(|row| query.is_empty() || row.matches_query(&query))
+                .cloned()
+                .collect();
         }
         if self.selected >= self.filtered_rows.len() {
             self.selected = self.filtered_rows.len().saturating_sub(1);
@@ -2232,9 +2240,9 @@ impl PickerState {
         if self.query == new_query {
             return;
         }
-        self.query = new_query;
+        let previous_query = std::mem::replace(&mut self.query, new_query);
         self.selected = 0;
-        self.apply_filter();
+        self.filter_rows(Some(&previous_query));
         if self.query.is_empty() {
             self.search_state = SearchState::Idle;
             return;
@@ -4522,14 +4530,16 @@ mod tests {
             .expect("initial page completed");
         state.relative_time_reference =
             Some(parse_timestamp_str("2025-01-02T00:00:00Z").expect("fixed time"));
-        // The retained row was filtered using its real checkout path; use a stable
-        // display path so the snapshot is independent of the temporary directory.
-        state.filtered_rows[0].cwd = Some(PathBuf::from("/repo/linked"));
+        // Use a stable display path only for the snapshot. Later searches reuse this row.
+        let original_cwd = state.filtered_rows[0]
+            .cwd
+            .replace(PathBuf::from("/repo/linked"));
         state.update_viewport(/*rows*/ 12, /*width*/ 100);
         assert_snapshot!(
             "resume_picker_linked_worktree",
             render_picker_list(&state, /*width*/ 100, /*height*/ 12)
         );
+        state.filtered_rows[0].cwd = original_cwd;
         assert_eq!(
             repository_cwd_filter(&primary, /*uses_remote_filesystem*/ false),
             ThreadListCwdFilter::Many(vec![
@@ -8280,6 +8290,51 @@ session_picker_view = "dense"
 
         assert!(state.has_more_above());
         assert!(state.has_more_below(/*viewport_height*/ 5));
+    }
+
+    #[test]
+    fn narrowing_and_widening_search_preserves_order_and_includes_new_pages() {
+        let (mut state, _) = local_db_first_state();
+        let pick = make_row("/pick", "2025-01-02T00:00:00Z", "Picker");
+        let pin = make_row("/pin", "2025-01-01T00:00:00Z", "Pin");
+        state.ingest_page(page(
+            vec![pick.clone(), pin.clone()],
+            /*next_cursor*/ None,
+            /*num_scanned_files*/ 2,
+            /*reached_scan_cap*/ false,
+        ));
+        state.set_query("Pi".to_string());
+        state.selected = 1;
+        state.set_query("Pic".to_string());
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.filtered_rows, vec![pick.clone()]);
+
+        let newer = make_row("/picture", "2025-01-03T00:00:00Z", "picture");
+        state.ingest_page(page(
+            vec![newer.clone()],
+            /*next_cursor*/ None,
+            /*num_scanned_files*/ 1,
+            /*reached_scan_cap*/ false,
+        ));
+        assert_eq!(state.filtered_rows, vec![newer.clone(), pick.clone()]);
+        state.set_query("Pi".to_string());
+        assert_eq!(state.filtered_rows, vec![newer, pick, pin]);
+    }
+
+    #[test]
+    fn extending_query_can_change_lowercase_prefix() {
+        let (mut state, _) = local_db_first_state();
+        let row = make_row("/sigma", "2025-01-01T00:00:00Z", "ΟΣΑ");
+        state.ingest_page(page(
+            vec![row.clone()],
+            /*next_cursor*/ None,
+            /*num_scanned_files*/ 1,
+            /*reached_scan_cap*/ false,
+        ));
+        state.set_query("ΟΣ".to_string());
+        assert!(state.filtered_rows.is_empty());
+        state.set_query("ΟΣΑ".to_string());
+        assert_eq!(state.filtered_rows, vec![row]);
     }
 
     #[tokio::test]
