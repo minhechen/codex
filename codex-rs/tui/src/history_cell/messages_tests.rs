@@ -337,12 +337,23 @@ fn raw_markdown_bypasses_the_rich_render_cache() {
 }
 
 #[test]
-fn visualization_directives_are_not_cached() {
+fn visualization_directives_with_a_viewer_are_not_cached() {
+    let home = tempfile::tempdir().expect("codex home");
+    let context = crate::inline_visualization::InlineVisualizationContext::new(
+        home.path(),
+        codex_protocol::ThreadId::new(),
+    )
+    .expect("local viewer context");
     for markdown in [
         "::codex-inline-vis{file=\"chart.html\"}",
         "\u{e200}visualize\u{e202}{\"path\":\"/tmp/chart.html\"}\u{e201}",
+        "```text\n::codex-inline-vis{file=\"example.html\"}\n```\n\n::codex-inline-vis{file=\"chart.html\"}",
     ] {
-        let cell = AgentMarkdownCell::new(markdown.to_string(), Path::new("/tmp"));
+        let cell = AgentMarkdownCell::new_with_inline_visualizations(
+            markdown.to_string(),
+            home.path(),
+            Some(context.clone()),
+        );
 
         cell.display_lines(/*width*/ 48);
 
