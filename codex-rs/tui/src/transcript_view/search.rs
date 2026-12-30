@@ -11,6 +11,8 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use std::ops::Range;
+use std::time::Duration;
+use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::select_mode::SelectSearchOrigin;
@@ -23,7 +25,11 @@ mod presentation;
 
 const QUERY_BYTES: usize = 4096;
 const SCAN_BYTES: usize = 16 * 1024;
-const ENTRIES_PER_FRAME: usize = 8;
+// After the usual eight entries, keep scanning only if we have spent less than half
+// a 120 Hz frame. The entry cap bounds work even when the text is empty.
+const MIN_ENTRIES_PER_FRAME: usize = 8;
+const MAX_ENTRIES_PER_FRAME: usize = 64;
+const SCAN_TIME_BUDGET: Duration = Duration::from_millis(4);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Direction {
@@ -607,6 +613,14 @@ impl TranscriptView {
 
     /// Return true only while another local scanning frame can make progress.
     pub(crate) fn advance_search(&mut self, cells: &[Arc<dyn HistoryCell>]) -> bool {
+        self.advance_search_with_budget(cells, SCAN_TIME_BUDGET)
+    }
+
+    fn advance_search_with_budget(
+        &mut self,
+        cells: &[Arc<dyn HistoryCell>],
+        time_budget: Duration,
+    ) -> bool {
         if self.selection.is_some() && self.select_mode.is_none() {
             return false;
         }
@@ -633,8 +647,12 @@ impl TranscriptView {
         {
             self.search.progress = Progress::Exhausted;
         }
+        if !matches!(self.search.progress, Progress::Scanning(_)) {
+            return false;
+        }
+        let started = Instant::now();
         let mut scanned_bytes = 0;
-        for _ in 0..ENTRIES_PER_FRAME {
+        for count in 1..=MAX_ENTRIES_PER_FRAME {
             let Progress::Scanning(mut cursor) = self.search.progress else {
                 return false;
             };
@@ -660,10 +678,11 @@ impl TranscriptView {
             }
             scanned_bytes += window.len();
             self.advance_search_cursor(cells, cursor, window, text.len());
-            // Batch short entries without letting a frame scan an unbounded transcript.
             // The last window can overshoot the budget; its size and query overlap are bounded.
-            if scanned_bytes >= SCAN_BYTES {
-                return matches!(self.search.progress, Progress::Scanning(_));
+            if scanned_bytes >= SCAN_BYTES
+                || (count >= MIN_ENTRIES_PER_FRAME && started.elapsed() >= time_budget)
+            {
+                break;
             }
         }
         matches!(self.search.progress, Progress::Scanning(_))

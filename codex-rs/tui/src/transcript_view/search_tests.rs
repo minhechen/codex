@@ -848,17 +848,37 @@ fn short_history_entries_share_a_frame_without_starving_input() {
     view.begin_search();
     view.paste_search("needle");
 
-    let mut frames = 1;
-    while view.advance_search(&cells) {
-        frames += 1;
-        assert!(frames < 16, "short entries must not cost one frame each");
-    }
-    assert!(frames > 1, "large histories must still yield to input");
+    // Even with time to spare, yield before scanning the 65th entry.
+    assert!(view.advance_search_with_budget(&cells, Duration::MAX));
+    let Progress::Scanning(next) = view.search.progress else {
+        panic!("the oldest entry should still be pending");
+    };
+    assert_eq!(next.anchor.index, 0);
+    assert!(!view.advance_search_with_budget(&cells, Duration::MAX));
     let found = view.search.current.as_ref().expect("oldest match");
     assert_eq!(
         (found.anchor.index, found.anchor.offset..found.end),
         (0, 0..6)
     );
+}
+
+#[test]
+fn exhausted_time_budget_yields_after_eight_entries_and_allows_cancel() {
+    let mut cells = vec![cell("needle")];
+    cells.extend((0..8).map(|_| cell("newer message")));
+    let mut view = TranscriptView::default();
+    view.begin_search();
+    view.paste_search("needle");
+
+    assert!(view.advance_search_with_budget(&cells, Duration::ZERO));
+    let Progress::Scanning(next) = view.search.progress else {
+        panic!("search should yield before reaching the match");
+    };
+    assert_eq!(next.anchor.index, 0);
+    assert!(view.handle_search_key(KeyCode::Esc.into(), &cells));
+    assert!(!view.advance_search(&cells));
+    assert!(view.search.current.is_none());
+    assert!(!view.is_search_editing());
 }
 
 #[test]
