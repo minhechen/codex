@@ -76,8 +76,16 @@ async fn replay_resolves_visualizations_only_for_messages_that_can_use_them() ->
     assert_eq!(projected.len(), messages.len());
     assert_eq!(ROOT_RESOLUTIONS.replace(0), 1);
 
+    // Plain text and literal examples can reuse the transcript layout during scrolling.
+    for index in [0, 1, 3] {
+        for cell in [replayed[index].as_ref(), projected[index].as_ref()] {
+            assert!(cell.has_stable_transcript_height(), "{cell:?}");
+        }
+    }
+
     for index in [2, 4] {
         for cell in [replayed[index].as_ref(), projected[index].as_ref()] {
+            assert!(!cell.has_stable_transcript_height());
             let destination = cell
                 .display_hyperlink_lines(/*width*/ 80)
                 .iter()
@@ -106,6 +114,7 @@ async fn replay_resolves_visualizations_only_for_messages_that_can_use_them() ->
     assert_eq!(projected.len(), 1);
     assert_eq!(CODE_BLOCK_SCANS.get(), 0);
     for cell in [cloud[0].as_ref(), projected[0].as_ref()] {
+        assert!(cell.has_stable_transcript_height());
         assert!(cell.display_lines(/*width*/ 80).iter().any(|line| {
             line.to_string()
                 .contains("Visualization unavailable on this device")

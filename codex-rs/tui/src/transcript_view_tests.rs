@@ -1219,6 +1219,24 @@ impl HistoryCell for MutableHistoryCell {
 }
 
 #[test]
+fn fenced_visualization_example_allows_scrolling_without_refresh() {
+    let markdown = "```text\n::codex-inline-vis{file=\"chart.html\"}\n```\n\nbody\n\ntail";
+    let cells: Vec<Arc<dyn HistoryCell>> =
+        vec![Arc::new(crate::history_cell::AgentMarkdownCell::new(
+            markdown.to_string(),
+            std::path::Path::new("/tmp"),
+        ))];
+    let mut view = TranscriptView::default();
+    let bottom = render(&mut view, &cells, /*width*/ 60, /*height*/ 2);
+    assert!(text(&bottom).contains("tail"));
+    assert!(view.can_scroll_without_refresh(&cells, /*live_key*/ None));
+
+    view.scroll(&cells, /*rows*/ -100);
+    let top = render(&mut view, &cells, /*width*/ 60, /*height*/ 2);
+    assert!(text(&top).contains("::codex-inline-vis{file=\"chart.html\"}"));
+}
+
+#[test]
 fn cached_mutable_history_prevents_reusing_painted_geometry() {
     let mutable: Arc<dyn HistoryCell> = Arc::new(MutableHistoryCell {
         version: Arc::new(AtomicUsize::new(/*v*/ 1)),

@@ -597,8 +597,8 @@ impl HistoryCell for PendingAgentMessageCell {
 /// session that produced the message. Reusing the current process cwd during reflow would make old
 /// transcript content change meaning after a later `/cd` or resumed session.
 ///
-/// Ordinary markdown caches its latest rich render. Visualization directives bypass that cache
-/// because resolving their local file links depends on filesystem state that can change later.
+/// Only messages with a local visualization viewer depend on files that can change after rendering.
+/// Without a viewer, even a literal example or an unavailable visualization has a stable layout.
 #[derive(Debug)]
 pub(crate) struct AgentMarkdownCell {
     /// Reply identity used for completion replacement and corrected copy ordering.
@@ -654,9 +654,9 @@ impl AgentMarkdownCell {
             crate::inline_visualization::InlineVisualizationContext,
         >,
     ) -> Self {
-        let rendered_lines =
-            (!crate::inline_visualization::contains_inline_visualization(&markdown_source))
-                .then(MarkdownRenderCache::default);
+        let rendered_lines = inline_visualization_context
+            .is_none()
+            .then(MarkdownRenderCache::default);
         Self {
             interrupted_item: None,
             completed_item_id: None,
