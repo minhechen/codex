@@ -1,12 +1,11 @@
-use std::collections::VecDeque;
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io::BufRead;
-use std::io::BufReader;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::time::SystemTime;
+
+use memchr::memchr_iter;
 
 use super::HISTORY_READ_BUFFER_SIZE;
 use super::HistoryConfig;
@@ -101,8 +100,8 @@ struct RawHistoryBatchEntry {
 /// Look up a bounded batch of history records ending at `cursor`.
 ///
 /// The file is opened, identity-checked, and shared-locked once. Records are counted from the
-/// oldest offset on the initial lookup. Continuation lookups scan backward from the byte position
-/// returned with the previous batch. The result retains at most 128 rows and 64 KiB of raw JSONL,
+/// oldest offset on the initial lookup. Unchanged, uncapped histories can continue scanning
+/// backward from a previous byte position. The result retains at most 128 rows and 64 KiB of raw JSONL,
 /// except that one oversized newest row is returned alone so callers always make progress.
 ///
 /// # Errors
@@ -134,9 +133,9 @@ pub fn lookup_batch(
     ))
 }
 
-/// Selects the anchored backward scan only for an unchanged, uncapped history file.
+/// Reuse a byte boundary only for an unchanged, uncapped history file.
 ///
-/// Capped histories always use the forward scan because trimming rewrites them in place and a
+/// Capped histories always recount rows because trimming rewrites them in place and a
 /// same-size rewrite may not be distinguishable from metadata on filesystems with coarse
 /// modification times. Falling back preserves absolute row semantics at the cost of rescanning
 /// that request from the beginning.
@@ -150,7 +149,9 @@ fn scan_batch(
         len: metadata.len(),
         modified: metadata.modified().ok(),
     };
-    if config.max_bytes.is_none()
+    // A zero limit disables trimming, just like an unset limit (see enforce_history_limit).
+    let capped = config.max_bytes.is_some_and(|limit| limit > 0);
+    if !capped
         && let Some(anchor) = cursor.byte_anchor
         && anchor.revision == revision
     {
@@ -158,74 +159,46 @@ fn scan_batch(
     }
 
     file.seek(SeekFrom::Start(0))?;
-    let mut batch = scan_batch_forward(file, cursor.end_offset, revision)?;
-    if config.max_bytes.is_some()
-        && let Some(next_older_cursor) = &mut batch.next_older_cursor
-    {
+    let Some((offset, position)) = locate_batch_end(file, cursor.end_offset)? else {
+        return Ok(HistoryBatch::default());
+    };
+    let mut batch = scan_batch_backward(file, offset, position, revision)?;
+    if capped && let Some(next_older_cursor) = &mut batch.next_older_cursor {
         next_older_cursor.byte_anchor = None;
     }
     Ok(batch)
 }
 
-/// Streams from byte zero through `end_offset`, retaining only the bounded newest suffix.
-///
-/// This path establishes byte positions for later continuation cursors and is also the safe
-/// fallback when an existing cursor belongs to an older file revision. Oversized rows are tracked
-/// by position and length, then materialized only if they remain in the returned suffix.
-fn scan_batch_forward(
-    file: &mut File,
-    end_offset: usize,
-    revision: HistoryFileRevision,
-) -> std::io::Result<HistoryBatch> {
-    let mut suffix = VecDeque::new();
-    let mut suffix_bytes = 0usize;
-    {
-        let mut byte_position = 0u64;
-        let mut reader = BufReader::with_capacity(HISTORY_READ_BUFFER_SIZE, &mut *file);
-
-        'rows: for offset in 0..=end_offset {
-            let mut byte_len = 0usize;
-            let mut bytes = Some(Vec::new());
-            loop {
-                let buffer = reader.fill_buf()?;
-                if buffer.is_empty() {
-                    if byte_len == 0 {
-                        break 'rows;
-                    }
-                    break;
-                }
-
-                let newline = buffer.iter().position(|byte| *byte == b'\n');
-                let consumed = newline.map_or(buffer.len(), |index| index + 1);
-                byte_len = byte_len.saturating_add(consumed);
-                if let Some(buffered) = bytes.as_mut() {
-                    if byte_len <= MAX_BATCH_BYTES {
-                        buffered.extend_from_slice(&buffer[..consumed]);
-                    } else {
-                        bytes = None;
-                    }
-                }
-                reader.consume(consumed);
-                if newline.is_some() {
-                    break;
-                }
+/// Locate the exclusive end of the requested row without copying every preceding record.
+/// A trim can leave fewer rows than the cursor expects, including an unterminated last row.
+fn locate_batch_end(file: &mut File, end_offset: usize) -> std::io::Result<Option<(usize, u64)>> {
+    let mut buffer = vec![0; MAX_BATCH_BYTES];
+    let mut position = 0_u64;
+    let mut complete_rows = 0_usize;
+    let mut partial_row = false;
+    loop {
+        let n = match file.read(&mut buffer) {
+            Ok(0) => {
+                let rows = complete_rows + usize::from(partial_row);
+                return Ok(rows.checked_sub(1).map(|offset| (offset, position)));
             }
-
-            retain_row(
-                &mut suffix,
-                &mut suffix_bytes,
-                RawHistoryBatchEntry {
-                    offset,
-                    byte_position,
-                    byte_len,
-                    bytes,
-                },
-            );
-            byte_position += byte_len as u64;
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let chunk = &buffer[..n];
+        let newlines = memchr_iter(b'\n', chunk).count();
+        let remaining = end_offset - complete_rows;
+        if newlines > remaining {
+            let end = memchr_iter(b'\n', chunk)
+                .nth(remaining)
+                .ok_or_else(|| std::io::Error::other("missing history row boundary"))?;
+            return Ok(Some((end_offset, position + end as u64 + 1)));
         }
+        complete_rows += newlines;
+        position += n as u64;
+        partial_row = !chunk.ends_with(b"\n");
     }
-
-    finish_materialized_batch(file, suffix.into_iter().rev().collect(), revision)
 }
 
 /// Reads complete rows backward from a validated exclusive byte boundary.
@@ -321,32 +294,6 @@ fn finish_materialized_batch(
     finish_batch(entries, revision)
 }
 
-/// Retains the newest suffix seen by a forward scan under both row and byte caps.
-///
-/// A single oversized row replaces the suffix so the newest requested record is always returned
-/// and callers can continue to an older cursor.
-fn retain_row(
-    suffix: &mut VecDeque<RawHistoryBatchEntry>,
-    suffix_bytes: &mut usize,
-    entry: RawHistoryBatchEntry,
-) {
-    let row_bytes = entry.byte_len;
-    if row_bytes > MAX_BATCH_BYTES {
-        suffix.clear();
-        *suffix_bytes = row_bytes;
-        suffix.push_back(entry);
-        return;
-    }
-
-    *suffix_bytes += row_bytes;
-    suffix.push_back(entry);
-    while suffix.len() > MAX_BATCH_ROWS || *suffix_bytes > MAX_BATCH_BYTES {
-        if let Some(removed) = suffix.pop_front() {
-            *suffix_bytes -= removed.byte_len;
-        }
-    }
-}
-
 /// Appends one newest-to-oldest row and reports whether the backward scan should continue.
 ///
 /// Returning `false` means the batch is complete. An oversized first row is retained alone;
@@ -367,7 +314,7 @@ fn retain_newest_row(
     }
     *entries_bytes += row_bytes;
     entries.push(entry);
-    true
+    entries.len() < MAX_BATCH_ROWS && *entries_bytes < MAX_BATCH_BYTES
 }
 
 /// Parses newest-first rows and anchors the continuation at the oldest retained row's start.
