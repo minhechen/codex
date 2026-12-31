@@ -60,6 +60,62 @@ async fn search_batch_returns_bounded_newest_first_absolute_offsets() {
 }
 
 #[tokio::test]
+async fn zero_history_limit_preserves_the_uncapped_cursor() {
+    let entries: Vec<_> = (0..150).map(|offset| entry(offset, "row")).collect();
+    let (home, unlimited) = batch_for(&entries, /*end_offset*/ 149).await;
+    let history = History {
+        max_bytes: Some(0),
+        ..History::default()
+    };
+    let config = HistoryConfig::new(home.path(), &history);
+    let (log_id, _) = history_metadata(&config).await;
+    let batch = lookup_batch(log_id, HistoryBatchCursor::new(149), &config)
+        .expect("read history with trimming disabled");
+    assert_eq!(batch.next_older_cursor, unlimited.next_older_cursor);
+}
+
+#[tokio::test]
+async fn capped_search_clamps_stale_offsets_and_counts_malformed_rows_across_chunks() {
+    let home = TempDir::new().expect("temp dir");
+    let history = History {
+        max_bytes: Some(1_000_000),
+        ..History::default()
+    };
+    let config = HistoryConfig::new(home.path(), &history);
+    let path = home.path().join(HISTORY_FILENAME);
+    File::create(&path).expect("create empty history");
+    let (log_id, _) = history_metadata(&config).await;
+    let stale = HistoryBatchCursor::new(399);
+    assert_eq!(
+        lookup_batch(log_id, stale, &config).expect("read empty history"),
+        HistoryBatch::default()
+    );
+
+    // End the first malformed row at a chunk boundary and leave the last row unterminated.
+    let mut bytes = vec![b'x'; 64 * 1024 - 1];
+    bytes.extend_from_slice(b"\n\n\xff\n");
+    for offset in 3..135 {
+        serde_json::to_writer(&mut bytes, &entry(offset, "row")).expect("serialize entry");
+        if offset != 134 {
+            bytes.extend_from_slice(b"\r\n");
+        }
+    }
+    std::fs::write(path, bytes).expect("write shortened history");
+    let mut rows = Vec::new();
+    let mut cursor = Some(stale);
+    while let Some(next) = cursor {
+        let batch = lookup_batch(log_id, next, &config).expect("read history");
+        rows.extend(batch.entries);
+        cursor = batch.next_older_cursor;
+    }
+    assert_eq!(rows.len(), 135);
+    for (offset, row) in (0..135).rev().zip(rows) {
+        assert_eq!(row.offset, offset);
+        assert_eq!(row.entry, (offset >= 3).then(|| entry(offset, "row")));
+    }
+}
+
+#[tokio::test]
 async fn search_batch_invalidates_byte_cursor_after_in_place_rewrite() {
     let original: Vec<_> = (0..400)
         .map(|offset| entry(offset, format!("old row {offset}")))
