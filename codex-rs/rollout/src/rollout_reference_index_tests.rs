@@ -52,6 +52,72 @@ async fn scans_active_archived_and_compressed_history_bases() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn scan_counts_references_across_batches_with_unreadable_headers() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let parent = thread_id(Uuid::from_u128(1))?;
+    let mut expected = 0usize;
+    for n in 2..=140 {
+        let uuid = Uuid::from_u128(n);
+        let path = if n % 2 == 0 {
+            active_rollout_path(home.path(), uuid)
+        } else {
+            archived_rollout_path(home.path(), uuid)
+        };
+        write_rollout(
+            path.clone(),
+            thread_id(uuid)?,
+            Some(history_position(parent)),
+        )?;
+        if n % 7 == 0 {
+            fs::write(&path, b"invalid\n")?;
+        } else {
+            expected += 1;
+        }
+        if n % 3 == 0 {
+            compress_now(&path)?;
+        }
+    }
+
+    let index = RolloutReferenceIndex::scan(home.path()).await?;
+    assert_eq!(index.reference_count(parent), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rescan_finds_new_compressed_attachment_despite_invalid_active_copy() -> anyhow::Result<()>
+{
+    let home = TempDir::new()?;
+    let parent = thread_id(Uuid::from_u128(1))?;
+    let uuid = Uuid::from_u128(2);
+    let child = thread_id(uuid)?;
+    let active = active_rollout_path(home.path(), uuid);
+    write_rollout(active.clone(), child, /*history_base*/ None)?;
+    fs::write(&active, b"invalid\n")?;
+    let first = RolloutReferenceIndex::scan(home.path()).await?;
+    assert_eq!(first.external_attached_child(&[parent]), None);
+
+    let archived = archived_rollout_path(home.path(), uuid);
+    write_rollout(archived.clone(), child, Some(history_position(parent)))?;
+    let mut header: serde_json::Value = serde_json::from_slice(&fs::read(&archived)?)?;
+    header["payload"]["forked_from_id"] = serde_json::json!(parent);
+    header["payload"]["attached_thread"] = serde_json::json!(true);
+    // The metadata reader tolerates malformed lines before the session header.
+    fs::write(&archived, format!("invalid\n{header}\n"))?;
+    compress_now(&archived)?;
+
+    let second = RolloutReferenceIndex::scan(home.path()).await?;
+    assert_eq!(second.external_attached_child(&[parent]), Some(child));
+    assert_eq!(second.external_attached_child(&[parent, child]), None);
+    assert_eq!(second.reference_count(parent), 1);
+    let compressed = archived.with_extension("jsonl.zst");
+    assert_eq!(
+        second.rollouts_for_thread(child).collect::<Vec<_>>(),
+        vec![(child, compressed.as_path())]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn active_duplicate_wins_without_double_counting() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let active_source_id = thread_id(Uuid::from_u128(8))?;
