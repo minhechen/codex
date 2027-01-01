@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::hash_map::Entry;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,11 +9,16 @@ use std::path::PathBuf;
 use codex_protocol::RolloutId;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HistoryPosition;
+use futures::StreamExt;
+use futures::stream::FuturesOrdered;
 
 use crate::ARCHIVED_SESSIONS_SUBDIR;
 use crate::SESSIONS_SUBDIR;
 use crate::compression::RolloutFile;
 use crate::rollout_file_name::RolloutFileName;
+
+// Bound open descriptors and concurrent zstd decoders independently of history size.
+const MAX_PENDING_METADATA_READS: usize = 8;
 
 /// Fork relationships discovered from local rollout metadata.
 ///
@@ -93,6 +97,14 @@ impl RolloutReferenceIndex {
         thread_ids: Option<&HashSet<ThreadId>>,
     ) -> io::Result<Self> {
         let mut rollouts_by_id = HashMap::new();
+        // Preserve traversal order even when an archived duplicate finishes reading first.
+        // Only the first readable copy of a rollout contributes a reference.
+        let mut pending = FuturesOrdered::new();
+        let mut record = |candidate: Option<(RolloutId, IndexedRollout)>| {
+            if let Some((id, rollout)) = candidate {
+                rollouts_by_id.entry(id).or_insert(rollout);
+            }
+        };
         while let Some(directory) = stack.pop() {
             let mut entries = match tokio::fs::read_dir(directory.as_path()).await {
                 Ok(entries) => entries,
@@ -121,22 +133,14 @@ impl RolloutReferenceIndex {
                 if thread_ids.is_some_and(|ids| !ids.contains(&file_name.thread_id())) {
                     continue;
                 }
-                let rollout_id = file_name.rollout_id();
-                let Ok(meta) = crate::read_session_meta_line(rollout_file.path()).await else {
-                    continue;
-                };
-                if let Entry::Vacant(entry) = rollouts_by_id.entry(rollout_id) {
-                    entry.insert(IndexedRollout {
-                        thread_id: meta.meta.id,
-                        path: rollout_file.into_path(),
-                        history_base: meta.meta.history_base,
-                        attached_to_thread_id: meta
-                            .meta
-                            .forked_from_id
-                            .filter(|_| meta.meta.attached_thread),
-                    });
+                pending.push_back(read_rollout(file_name.rollout_id(), rollout_file));
+                if pending.len() == MAX_PENDING_METADATA_READS {
+                    record(pending.next().await.flatten());
                 }
             }
+        }
+        while let Some(candidate) = pending.next().await {
+            record(candidate);
         }
 
         let mut reference_counts_by_rollout = HashMap::new();
@@ -195,6 +199,19 @@ impl RolloutReferenceIndex {
             .filter(move |(_, rollout)| rollout.thread_id == thread_id)
             .map(|(rollout_id, rollout)| (*rollout_id, rollout.path.as_path()))
     }
+}
+
+async fn read_rollout(id: RolloutId, file: RolloutFile) -> Option<(RolloutId, IndexedRollout)> {
+    let meta = crate::read_session_meta_line(file.path()).await.ok()?.meta;
+    Some((
+        id,
+        IndexedRollout {
+            thread_id: meta.id,
+            path: file.into_path(),
+            history_base: meta.history_base,
+            attached_to_thread_id: meta.forked_from_id.filter(|_| meta.attached_thread),
+        },
+    ))
 }
 
 #[cfg(test)]
